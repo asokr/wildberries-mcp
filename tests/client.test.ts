@@ -102,6 +102,30 @@ describe("WBClient", () => {
     expect(msg).toContain("bad token");
     expect(msg).toContain("requestId=req-9");
     expect(msg).toContain(HOSTS.advert); // host is in the message for diagnosability
+    expect(msg).toContain("Реклама");
+    expect(msg).toContain("категории доступа");
+  });
+
+  it("names the missing statistics scope on 403 and redacts the API token", async () => {
+    const token = "wb-live-token-do-not-leak-xyz";
+    globalThis.fetch = vi.fn().mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({
+          errorText: `rejected ${token}`,
+          requestId: "req-stat",
+        }),
+        { status: 403, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const client = new WBClient({ token, maxRetries: 0 });
+    const err = await client.get(HOSTS.statistics, "/api/v1/supplier/sales").catch((e: Error) => e);
+    const msg = (err as Error).message;
+    expect(msg).toContain("403");
+    expect(msg).toContain("Статистика");
+    expect(msg).toContain(HOSTS.statistics);
+    expect(msg).toContain("[redacted]");
+    expect(msg).not.toContain(token);
   });
 
   it("handles 204 No Content", async () => {

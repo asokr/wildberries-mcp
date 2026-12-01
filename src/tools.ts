@@ -383,11 +383,50 @@ export const toolDefinitions = {
 
 export type ToolName = keyof typeof toolDefinitions;
 
+/** Mutations. Hidden and rejected unless `WB_ALLOW_WRITE_TOOLS=true`. */
+export const WRITE_TOOL_NAMES = [
+  "update_prices",
+  "update_stocks",
+  "create_supply",
+  "add_orders_to_supply",
+  "deliver_supply",
+  "reply_feedback",
+  "reply_question",
+] as const satisfies readonly ToolName[];
+
+export type WriteToolName = (typeof WRITE_TOOL_NAMES)[number];
+
+const WRITE_TOOL_SET: ReadonlySet<string> = new Set(WRITE_TOOL_NAMES);
+
+export function isWriteTool(name: string): name is WriteToolName {
+  return WRITE_TOOL_SET.has(name);
+}
+
+export function visibleToolNames(allowWriteTools: boolean): ToolName[] {
+  return (Object.keys(toolDefinitions) as ToolName[]).filter((name) => allowWriteTools || !isWriteTool(name));
+}
+
+export function visibleToolCount(allowWriteTools: boolean): number {
+  return visibleToolNames(allowWriteTools).length;
+}
+
+export interface HandleToolContext {
+  /** When false, write tools throw before any API call. Omitted means allowed (direct unit tests). */
+  allowWriteTools?: boolean;
+}
+
 export async function handleTool(
   client: WBClient,
   name: ToolName,
   args: Record<string, unknown>,
+  context: HandleToolContext = {},
 ): Promise<unknown> {
+  if (context.allowWriteTools === false && isWriteTool(name)) {
+    throw new Error(
+      `Write tool "${name}" is disabled. Set WB_ALLOW_WRITE_TOOLS=true to enable write tools ` +
+        "(update_prices, update_stocks, create_supply, add_orders_to_supply, deliver_supply, reply_feedback, reply_question).",
+    );
+  }
   switch (name) {
     // ----- Products & content -----
     case "list_products": {

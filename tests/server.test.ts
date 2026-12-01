@@ -1,8 +1,8 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer, TOOL_COUNT } from "../src/server.js";
-import { toolDefinitions } from "../src/tools.js";
+import { toolDefinitions, WRITE_TOOL_NAMES, visibleToolCount } from "../src/tools.js";
 import { HOSTS, type WBClient } from "../src/client.js";
 
 function mockClient(): WBClient {
@@ -13,16 +13,27 @@ function mockClient(): WBClient {
     patch: vi.fn().mockResolvedValue({ ok: true }),
     request: vi.fn().mockResolvedValue({ ok: true }),
     pollUntil: vi.fn(),
+    redact: (text: string) => text,
   } as unknown as WBClient;
 }
 
-async function connectedClient(wb: WBClient) {
-  const server = createServer(wb, "0.0.0-test");
+async function connectedClient(
+  wb: WBClient,
+  options?: { allowWriteTools?: boolean; maxResponseChars?: number },
+) {
+  const server = createServer(wb, "0.0.0-test", options);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "0.0.0" });
   await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
   return { client, server };
 }
+
+const previousWriteFlag = process.env.WB_ALLOW_WRITE_TOOLS;
+
+afterEach(() => {
+  if (previousWriteFlag === undefined) delete process.env.WB_ALLOW_WRITE_TOOLS;
+  else process.env.WB_ALLOW_WRITE_TOOLS = previousWriteFlag;
+});
 
 describe("createServer", () => {
   it("registers all tools without throwing (regression guard for SDK Zod-schema requirement)", () => {
@@ -30,8 +41,8 @@ describe("createServer", () => {
     expect(TOOL_COUNT).toBe(Object.keys(toolDefinitions).length);
   });
 
-  it("advertises every tool with a valid input schema via tools/list", async () => {
-    const { client, server } = await connectedClient(mockClient());
+  it("advertises every tool with a valid input schema via tools/list when writes are enabled", async () => {
+    const { client, server } = await connectedClient(mockClient(), { allowWriteTools: true });
     try {
       const { tools } = await client.listTools();
       expect(tools).toHaveLength(TOOL_COUNT);
@@ -45,6 +56,87 @@ describe("createServer", () => {
       const names = tools.map((t) => t.name);
       expect(names).toContain("list_products");
       expect(names).toContain("get_balance");
+      for (const name of WRITE_TOOL_NAMES) expect(names).toContain(name);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("hides and rejects all 7 write tools unless WB_ALLOW_WRITE_TOOLS=true", async () => {
+    delete process.env.WB_ALLOW_WRITE_TOOLS;
+    const wb = mockClient();
+    const hidden = await connectedClient(wb);
+    try {
+      const { tools } = await hidden.client.listTools();
+      expect(tools).toHaveLength(visibleToolCount(false));
+      expect(tools).toHaveLength(TOOL_COUNT - WRITE_TOOL_NAMES.length);
+      const names = tools.map((t) => t.name);
+      for (const name of WRITE_TOOL_NAMES) expect(names).not.toContain(name);
+      expect(names).toContain("get_sales");
+
+      const blocked = await hidden.client.callTool({
+        name: "update_prices",
+        arguments: { prices: [{ nmID: 1, price: 10 }] },
+      });
+      expect(blocked.isError).toBe(true);
+      expect(wb.post).not.toHaveBeenCalled();
+    } finally {
+      await hidden.server.close();
+    }
+
+    process.env.WB_ALLOW_WRITE_TOOLS = "true";
+    const wbOn = mockClient();
+    const enabled = await connectedClient(wbOn);
+    try {
+      const { tools } = await enabled.client.listTools();
+      expect(tools.map((t) => t.name)).toContain("update_prices");
+      const res = await enabled.client.callTool({
+        name: "update_prices",
+        arguments: { prices: [{ nmID: 1, price: 10 }] },
+      });
+      expect(res.isError).toBeFalsy();
+      expect(wbOn.post).toHaveBeenCalled();
+    } finally {
+      await enabled.server.close();
+    }
+  });
+
+  it("truncates a large tool payload and keeps numeric values exact", async () => {
+    const wb = mockClient();
+    const rows = Array.from({ length: 40 }, (_, i) => ({
+      saleID: `s-${i}`,
+      nmId: 1000 + i,
+      price: 1990,
+      finishedPrice: 1490.5,
+      quantity: 2,
+    }));
+    (wb.get as ReturnType<typeof vi.fn>).mockResolvedValueOnce(rows);
+    const { client, server } = await connectedClient(wb, { maxResponseChars: 2500 });
+    try {
+      const res = (await client.callTool({
+        name: "get_sales",
+        arguments: { dateFrom: "2024-01-01T00:00:00Z" },
+      })) as { isError?: boolean; content: Array<{ type: string; text: string }> };
+      expect(res.isError).toBeFalsy();
+      const payload = JSON.parse(res.content[0]!.text) as {
+        truncated: boolean;
+        totalCount: number;
+        returnedCount: number;
+        items: Array<{ price: number; finishedPrice: number }>;
+        numericTotals: { price: number; finishedPrice: number; quantity: number };
+      };
+      expect(payload.truncated).toBe(true);
+      expect(payload.totalCount).toBe(40);
+      expect(payload.returnedCount).toBeGreaterThan(0);
+      expect(payload.returnedCount).toBeLessThan(40);
+      expect(payload.items).toHaveLength(payload.returnedCount);
+      expect(payload.items[0]!.price).toBe(1990);
+      expect(payload.items[0]!.finishedPrice).toBe(1490.5);
+      expect(payload.numericTotals.price).toBe(1990 * 40);
+      expect(payload.numericTotals.quantity).toBe(80);
+      expect(payload.numericTotals.finishedPrice).toBeCloseTo(1490.5 * 40, 5);
+      expect(res.content[0]!.text.length).toBeLessThanOrEqual(2500);
+      expect(res.content[0]!.text).not.toContain("s-39");
     } finally {
       await server.close();
     }

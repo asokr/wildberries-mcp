@@ -331,4 +331,12 @@ describe("error handling", () => {
     const client = createMockClient();
     await expect(handleTool(client, "nonexistent" as ToolName, {})).rejects.toThrow("Unknown tool");
   });
+
+  it("does not call the API for a write tool when writes are disabled", async () => {
+    const client = createMockClient();
+    await expect(
+      handleTool(client, "reply_feedback", { id: "fb", text: "hi" }, { allowWriteTools: false }),
+    ).rejects.toThrow(/disabled/);
+    expect(client.patch).not.toHaveBeenCalled();
+  });
 });

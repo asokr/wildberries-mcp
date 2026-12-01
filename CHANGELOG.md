@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0
+
+Multi-tenant HTTP for a shared platform, with read-only tools by default.
+
+### Added
+
+- **HTTP mode no longer needs `WB_API_TOKEN`.** stdio still requires it. `--http` binds to `HOST` (default `127.0.0.1`) and `PORT` (default `3000`) and refuses to start without `MCP_INTERNAL_SECRET`.
+- **Per-request cabinet auth.** `POST /mcp` requires `X-MCP-Secret` (compared with `crypto.timingSafeEqual`) and `X-WB-API-Token`. `X-WB-Cabinet-Id` selects the cabinet; when it is missing, the key is a short SHA-256 of the token. `GET /health` stays open and returns `{ status, version, tools, readOnly }`.
+- **Stateless Streamable HTTP.** Each request gets its own server, transport, and `WBClient`, closed when the response finishes. Tokens are not stored on the process.
+- **Per-cabinet rate limits.** Host budgets and 409 penalties are isolated by cabinet, with TTL and LRU eviction so idle cabinets do not leak memory.
+- **Read-only by default.** `update_prices`, `update_stocks`, `create_supply`, `add_orders_to_supply`, `deliver_supply`, `reply_feedback`, and `reply_question` are hidden and cannot be called unless `WB_ALLOW_WRITE_TOOLS=true`.
+- **Response cap.** Large lists and reports are sliced to `WB_MAX_RESPONSE_CHARS` (default 30000) with `truncated`, `totalCount`, `returnedCount`, and a short summary. Returned numbers are not rounded.
+- **Scope errors.** A 401 or 403 names the Wildberries token category for that host (Контент, Статистика, Реклама, and the rest).
+- Tokens, `WB_API_TOKEN`, and `X-MCP-Secret` are redacted from error text and are not written to logs.
+
 ## 1.0.0
 
 First release that actually works against the production Wildberries API. Two

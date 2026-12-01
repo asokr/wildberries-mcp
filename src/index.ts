@@ -1,85 +1,57 @@
 #!/usr/bin/env node
 /**
  * Wildberries Seller API MCP Server.
- * Production-grade per-category rate limiting with 409 penalty protection.
  *
  * Usage:
- *   WB_API_TOKEN=... wildberries-mcp          # stdio transport
- *   WB_API_TOKEN=... wildberries-mcp --http    # Streamable HTTP transport (port 3000)
+ *   WB_API_TOKEN=... wildberries-mcp
+ *       stdio transport. One token from the environment.
+ *   MCP_INTERNAL_SECRET=... wildberries-mcp --http
+ *       Streamable HTTP. WB_API_TOKEN is not used. Each request carries
+ *       X-MCP-Secret, X-WB-API-Token, and optionally X-WB-Cabinet-Id.
+ *       Binds to HOST (default 127.0.0.1) and PORT (default 3000).
  */
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { WBClient } from "./client.js";
-import { toolDefinitions } from "./tools.js";
-import { createServer, TOOL_COUNT } from "./server.js";
+import { loadRuntimeConfig } from "./config.js";
+import { createMcpHttpServer } from "./http.js";
+import { createServer } from "./server.js";
+import { visibleToolCount } from "./tools.js";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.1.0";
 
-const WB_API_TOKEN = process.env.WB_API_TOKEN;
-
-if (!WB_API_TOKEN) {
-  process.stderr.write(
-    "ERROR: WB_API_TOKEN environment variable is required.\n" +
-      "Get your API token at https://seller.wildberries.ru/supplier-settings/access-to-api\n",
-  );
+let config;
+try {
+  config = loadRuntimeConfig(process.env, process.argv.slice(2));
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`ERROR: ${message}\n`);
   process.exit(1);
 }
 
-const client = new WBClient({ token: WB_API_TOKEN });
-
-// Transport selection
-const cliArgs = process.argv.slice(2);
-const useHttp = cliArgs.includes("--http");
-
-if (useHttp) {
-  const { StreamableHTTPServerTransport } = await import(
-    "@modelcontextprotocol/sdk/server/streamableHttp.js"
-  );
-  const http = await import("node:http");
-
-  const PORT = parseInt(process.env.PORT ?? "3000", 10);
-  if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
-    process.stderr.write(`ERROR: invalid PORT "${process.env.PORT}"\n`);
-    process.exit(1);
-  }
-
-  const httpServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
-
-    if (url.pathname === "/mcp" && req.method === "POST") {
-      // Fresh stateless server+transport per request.
-      const server = createServer(client, VERSION);
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-      });
-      res.on("close", () => {
-        void transport.close();
-        void server.close();
-      });
-      await server.connect(transport);
-      await transport.handleRequest(req, res);
-    } else if (url.pathname === "/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          status: "ok",
-          version: VERSION,
-          tools: Object.keys(toolDefinitions).length,
-        }),
-      );
-    } else {
-      res.writeHead(404);
-      res.end("Not found");
-    }
+if (config.mode === "http") {
+  const httpServer = createMcpHttpServer({
+    secret: config.secret,
+    version: VERSION,
+    allowWriteTools: config.allowWriteTools,
+    maxResponseChars: config.maxResponseChars,
   });
-
-  httpServer.listen(PORT, () => {
+  const activeTools = visibleToolCount(config.allowWriteTools);
+  httpServer.listen(config.port, config.host, () => {
+    const address = httpServer.address();
+    const boundPort = typeof address === "object" && address ? address.port : config.port;
+    const readOnly = config.allowWriteTools ? "write-enabled" : "read-only";
     process.stderr.write(
-      `[wildberries-mcp] Streamable HTTP server on http://localhost:${PORT}/mcp (${TOOL_COUNT} tools)\n`,
+      `[wildberries-mcp] Streamable HTTP server on http://${config.host}:${boundPort}/mcp (${activeTools} tools, ${readOnly})\n`,
     );
   });
 } else {
-  const server = createServer(client, VERSION);
+  const client = new WBClient({ token: config.token });
+  const server = createServer(client, VERSION, {
+    allowWriteTools: config.allowWriteTools,
+    maxResponseChars: config.maxResponseChars,
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  process.stderr.write(`[wildberries-mcp] Connected via stdio (${TOOL_COUNT} tools)\n`);
+  const activeTools = visibleToolCount(config.allowWriteTools);
+  process.stderr.write(`[wildberries-mcp] Connected via stdio (${activeTools} tools)\n`);
 }

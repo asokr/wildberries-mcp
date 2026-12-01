@@ -152,3 +152,92 @@ export class RateLimiterPool {
     return this.limiters.size;
   }
 }
+
+const DEFAULT_MAX_CABINETS = 512;
+/** Drop a cabinet's buckets after 30 minutes without a request. */
+const DEFAULT_CABINET_TTL_MS = 30 * 60 * 1000;
+
+export interface CabinetRateLimiterStoreOptions {
+  /** Hard cap on cabinets kept in memory (LRU eviction). Minimum 1. */
+  maxCabinets?: number;
+  /** Evict a cabinet after this many ms without a request. */
+  ttlMs?: number;
+  /** Per-host / per-endpoint limits applied inside every cabinet pool. */
+  configs?: Record<string, RateLimitConfig>;
+  fallback?: RateLimitConfig;
+  /** Clock override for tests. */
+  now?: () => number;
+}
+
+/**
+ * One {@link RateLimiterPool} per cabinet. Host budgets and 409 penalties
+ * never cross cabinets, so a busy seller cannot drain another seller's
+ * tokens. Idle cabinets are dropped (TTL) and the map is capped (LRU) so a
+ * long-running multi-tenant process does not grow without bound.
+ *
+ * The store keeps limiter state only — never API tokens.
+ */
+export class CabinetRateLimiterStore {
+  private readonly entries = new Map<string, { pool: RateLimiterPool; lastUsed: number }>();
+  private readonly maxCabinets: number;
+  private readonly ttlMs: number;
+  private readonly configs: Record<string, RateLimitConfig>;
+  private readonly fallback: RateLimitConfig;
+  private readonly now: () => number;
+
+  constructor(options: CabinetRateLimiterStoreOptions = {}) {
+    const requested = options.maxCabinets ?? DEFAULT_MAX_CABINETS;
+    this.maxCabinets = Number.isFinite(requested) && requested >= 1 ? Math.floor(requested) : DEFAULT_MAX_CABINETS;
+    this.ttlMs = options.ttlMs ?? DEFAULT_CABINET_TTL_MS;
+    this.configs = options.configs ?? {};
+    this.fallback = options.fallback ?? { rpm: 300, minIntervalMs: 200 };
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  /** Get (or create) the isolated limiter pool for a cabinet. Refreshes LRU/TTL. */
+  poolFor(cabinetKey: string): RateLimiterPool {
+    this.evictExpired();
+    const existing = this.entries.get(cabinetKey);
+    if (existing) {
+      this.entries.delete(cabinetKey);
+      existing.lastUsed = this.now();
+      this.entries.set(cabinetKey, existing);
+      return existing.pool;
+    }
+
+    while (this.entries.size >= this.maxCabinets && this.entries.size > 0) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+
+    const pool = new RateLimiterPool(this.configs, this.fallback);
+    this.entries.set(cabinetKey, { pool, lastUsed: this.now() });
+    return pool;
+  }
+
+  private evictExpired(): void {
+    if (!(this.ttlMs > 0)) return;
+    const now = this.now();
+    for (const [key, entry] of this.entries) {
+      if (now - entry.lastUsed > this.ttlMs) this.entries.delete(key);
+    }
+  }
+
+  /** Cabinets currently retained (expired entries are dropped first). */
+  get size(): number {
+    this.evictExpired();
+    return this.entries.size;
+  }
+
+  has(cabinetKey: string): boolean {
+    this.evictExpired();
+    return this.entries.has(cabinetKey);
+  }
+
+  /** Cabinet keys in LRU order (oldest first). Expired entries are dropped first. */
+  keys(): string[] {
+    this.evictExpired();
+    return [...this.entries.keys()];
+  }
+}
