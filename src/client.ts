@@ -11,9 +11,11 @@
  * per-request timeouts (AbortController), and structured WB error parsing.
  */
 import {
+  CabinetRateLimiterStore,
   RateLimiterPool,
   type RateLimitConfig,
 } from "./rate-limiter.js";
+import { redactSecrets, resolveCabinetKey } from "./tenant.js";
 
 /** Per-category API host domains. */
 export const HOSTS = {
@@ -30,6 +32,22 @@ export const HOSTS = {
 
 export type WBHostKey = keyof typeof HOSTS;
 export type WBHost = (typeof HOSTS)[WBHostKey];
+
+/**
+ * Seller-cabinet token category required by each API host.
+ * Surfaced on 401/403 so a missing scope is obvious.
+ */
+export const HOST_ACCESS_CATEGORY: Record<WBHost, string> = {
+  [HOSTS.content]: "Контент",
+  [HOSTS.prices]: "Цены и скидки",
+  [HOSTS.marketplace]: "Маркетплейс",
+  [HOSTS.statistics]: "Статистика",
+  [HOSTS.feedbacks]: "Отзывы и вопросы",
+  [HOSTS.analytics]: "Аналитика",
+  [HOSTS.common]: "Тарифы (Общее)",
+  [HOSTS.returns]: "Возвраты",
+  [HOSTS.advert]: "Реклама",
+};
 
 /** Finer-grained limiter keys for endpoints with their own strict caps. */
 export const LIMITER_KEYS = {
@@ -69,6 +87,16 @@ export interface WBClientOptions {
   timeoutMs?: number;
   /** Override a host domain -> domain (sandbox/testing). */
   hostOverrides?: Record<string, string>;
+  /**
+   * Shared per-cabinet limiter store. When set, host budgets and 409 penalties
+   * are isolated by `cabinetKey` (or a hash of the token). When omitted, this
+   * client owns a private pool — stdio and unit tests keep that behaviour.
+   */
+  rateLimitStore?: CabinetRateLimiterStore;
+  /** Stable cabinet id. Never pass the raw token; unsafe values are hashed. */
+  cabinetKey?: string;
+  /** Extra strings (for example the internal MCP secret) to strip from errors. */
+  redactSecrets?: readonly string[];
 }
 
 export interface RequestOptions {
@@ -85,19 +113,38 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 
 export class WBClient {
   private readonly token: string;
-  private readonly pool: RateLimiterPool;
+  private readonly cabinetKey: string;
+  private readonly pool: RateLimiterPool | undefined;
+  private readonly rateLimitStore: CabinetRateLimiterStore | undefined;
   private readonly maxRetries: number;
   private readonly timeoutMs: number;
   private readonly hostOverrides: Record<string, string>;
+  private readonly secrets: readonly string[];
 
   constructor(options: WBClientOptions) {
     this.token = options.token;
-    this.pool = new RateLimiterPool(HOST_LIMITS, { rpm: 300, minIntervalMs: 200 });
+    this.cabinetKey = resolveCabinetKey(options.cabinetKey, options.token);
+    this.rateLimitStore = options.rateLimitStore;
+    this.pool = options.rateLimitStore
+      ? undefined
+      : new RateLimiterPool(HOST_LIMITS, { rpm: 300, minIntervalMs: 200 });
     this.maxRetries = options.maxRetries ?? 3;
     const envTimeout = process.env["WB_TIMEOUT_MS"] ? parseInt(process.env["WB_TIMEOUT_MS"], 10) : NaN;
     this.timeoutMs =
       options.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_TIMEOUT_MS);
     this.hostOverrides = options.hostOverrides ?? {};
+    this.secrets = [options.token, ...(options.redactSecrets ?? [])];
+  }
+
+  /** Strip this client's token (and any extra secrets) from a message. */
+  redact(text: string): string {
+    return redactSecrets(text, this.secrets);
+  }
+
+  /** Limiter pool for this cabinet. Shared store, or the private pool. */
+  private resolvePool(): RateLimiterPool {
+    if (this.rateLimitStore) return this.rateLimitStore.poolFor(this.cabinetKey);
+    return this.pool as RateLimiterPool;
   }
 
   private headers(): Record<string, string> {
@@ -122,7 +169,7 @@ export class WBClient {
       }
     }
     const urlStr = url.toString();
-    const limiter = this.pool.for(opts.limiterKey ?? host);
+    const limiter = this.resolvePool().for(opts.limiterKey ?? host);
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
     const responseType = opts.responseType ?? "json";
 
@@ -147,11 +194,13 @@ export class WBClient {
         clearTimeout(timer);
         const aborted = err instanceof Error && err.name === "AbortError";
         lastError = new Error(
-          aborted
-            ? `WB API ${method} ${resolvedHost}${path} timed out after ${timeoutMs}ms`
-            : `WB API ${method} ${resolvedHost}${path} network error: ${
-                err instanceof Error ? err.message : String(err)
-              }`,
+          this.redact(
+            aborted
+              ? `WB API ${method} ${resolvedHost}${path} timed out after ${timeoutMs}ms`
+              : `WB API ${method} ${resolvedHost}${path} network error: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+          ),
         );
         // A timeout already consumed the full budget — retrying it just multiplies
         // latency. Retry transient network errors only.
@@ -175,8 +224,9 @@ export class WBClient {
 
       if (!response.ok) {
         const detail = await this.extractError(response);
+        const hint = accessDeniedHint(response.status, host);
         lastError = new Error(
-          `WB API ${method} ${resolvedHost}${path} → ${response.status}: ${detail}`,
+          this.redact(`WB API ${method} ${resolvedHost}${path} → ${response.status}: ${detail}${hint}`),
         );
         if (response.status >= 500 && attempt < this.maxRetries) {
           await this.sleep(1000 * (attempt + 1));
@@ -196,7 +246,9 @@ export class WBClient {
 
     throw (
       lastError ??
-      new Error(`WB API ${method} ${resolvedHost}${path} failed after ${this.maxRetries} retries`)
+      new Error(
+        this.redact(`WB API ${method} ${resolvedHost}${path} failed after ${this.maxRetries} retries`),
+      )
     );
   }
 
@@ -208,7 +260,7 @@ export class WBClient {
     try {
       parsed = JSON.parse(text);
     } catch {
-      return text.slice(0, 500);
+      return this.redact(text.slice(0, 500));
     }
     if (parsed && typeof parsed === "object") {
       const o = parsed as Record<string, unknown>;
@@ -221,9 +273,10 @@ export class WBClient {
         text;
       const requestId = o["requestId"] ?? o["request_id"];
       const msgStr = typeof msg === "string" ? msg : JSON.stringify(msg);
-      return requestId ? `${msgStr} (requestId=${requestId})` : msgStr;
+      const rendered = requestId ? `${msgStr} (requestId=${requestId})` : msgStr;
+      return this.redact(rendered);
     }
-    return text.slice(0, 500);
+    return this.redact(text.slice(0, 500));
   }
 
   /**
@@ -295,4 +348,14 @@ export class WBClient {
   ): Promise<T> {
     return this.request<T>("PATCH", host, path, body, { ...opts, query });
   }
+}
+
+function accessDeniedHint(status: number, host: WBHost): string {
+  if (status !== 401 && status !== 403) return "";
+  const category = HOST_ACCESS_CATEGORY[host];
+  if (!category) return "";
+  return (
+    ` Не хватает категории доступа «${category}» в API-ключе Wildberries (хост ${host}). ` +
+    `Включите категорию «${category}» в настройках ключа.`
+  );
 }

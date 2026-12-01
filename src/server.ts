@@ -6,38 +6,57 @@
  * (`server.tool()` rejects raw JSON Schema) and gives automatic input
  * validation. Extracted into a factory so it can be unit-tested with an
  * injected WBClient and an in-memory transport.
+ *
+ * Write tools are omitted unless `allowWriteTools` is set. Tool results are
+ * bounded by `maxResponseChars` before they reach the model.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { allowWriteToolsFromEnv } from "./config.js";
 import { WBClient } from "./client.js";
-import { toolDefinitions, handleTool, type ToolName } from "./tools.js";
+import { handleTool, toolDefinitions, visibleToolNames, type ToolName } from "./tools.js";
 import { toolSchemaToZodShape } from "./schema.js";
+import { boundToolResult, DEFAULT_MAX_RESPONSE_CHARS, serializeToolResult } from "./truncate.js";
 
+/** Full catalog size, including write tools that may be hidden at runtime. */
 export const TOOL_COUNT = Object.keys(toolDefinitions).length;
 
-export function createServer(client: WBClient, version: string): McpServer {
-  const server = new McpServer({ name: "wildberries-mcp", version });
+export interface CreateServerOptions {
+  /** Defaults to `WB_ALLOW_WRITE_TOOLS=true`. */
+  allowWriteTools?: boolean;
+  /** Pretty-printed JSON budget. Defaults to 30000. */
+  maxResponseChars?: number;
+}
 
-  for (const [name, def] of Object.entries(toolDefinitions)) {
-    const toolName = name as ToolName;
+export function createServer(
+  client: WBClient,
+  version: string,
+  options: CreateServerOptions = {},
+): McpServer {
+  const allowWriteTools = options.allowWriteTools ?? allowWriteToolsFromEnv(process.env.WB_ALLOW_WRITE_TOOLS);
+  const maxResponseChars = options.maxResponseChars ?? DEFAULT_MAX_RESPONSE_CHARS;
+  const server = new McpServer({ name: "wildberries-mcp", version });
+  for (const toolName of visibleToolNames(allowWriteTools)) {
+    const def = toolDefinitions[toolName];
     server.tool(
       toolName,
       def.description,
       toolSchemaToZodShape(def.inputSchema),
       async (args: Record<string, unknown>) => {
         try {
-          const result = await handleTool(client, toolName, args);
+          const result = await handleTool(client, toolName, args, { allowWriteTools });
+          const bounded = boundToolResult(result, maxResponseChars);
           return {
             content: [
               {
                 type: "text" as const,
-                text: JSON.stringify(result, null, 2),
+                text: serializeToolResult(bounded),
               },
             ],
           };
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return {
-            content: [{ type: "text" as const, text: `Error: ${message}` }],
+            content: [{ type: "text" as const, text: `Error: ${client.redact(message)}` }],
             isError: true,
           };
         }
